@@ -103,7 +103,26 @@
   }
   .card-header h3 { font-size: 0.78rem; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.06em; }
   .badge { background: var(--accent-dim); border: 1px solid var(--accent); color: var(--accent); font-size: 0.68rem; font-weight: 700; padding: 2px 8px; border-radius: 20px; }
-  .slots-list { padding: 10px; max-height: 350px; overflow-y: auto; }
+  .slots-list { padding: 10px; max-height: 420px; overflow-y: auto; }
+
+  /* Вкладки категорий */
+  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; padding: 10px; background: var(--surface2); border-bottom: 1px solid var(--border); }
+  .tab {
+    background: transparent; border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 4px; cursor: pointer; color: var(--text-muted); font-family: inherit;
+    display: flex; flex-direction: column; align-items: center; gap: 2px; transition: all 0.18s;
+  }
+  .tab:hover { border-color: var(--accent); }
+  .tab .tab-count { font-size: 1.05rem; font-weight: 700; color: var(--text); line-height: 1.2; }
+  .tab .tab-label { font-size: 0.68rem; font-weight: 600; letter-spacing: 0.02em; }
+  .tab.active { background: var(--accent-dim); border-color: var(--accent); color: var(--accent); }
+  .tab.active .tab-count { color: var(--accent); }
+  .archive-note { font-size: 0.7rem; color: var(--text-muted); text-align: center; padding: 2px 6px 10px; }
+  .slot-item.is-archive { opacity: 0.6; }
+  .slot-status.pending { background: rgba(201,168,76,0.15); color: var(--accent); }
+  .slot-status.approved { background: rgba(76,175,122,0.15); color: var(--success); }
+  .slot-status.cancel_requested { background: rgba(224,140,60,0.15); color: #e08c3c; }
+  .slot-status.past { background: rgba(122,128,153,0.15); color: var(--text-muted); }
   .slot-item {
     display: flex; align-items: center; justify-content: space-between;
     padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); margin-bottom: 5px; transition: border-color 0.2s;
@@ -170,9 +189,16 @@
   </div>
 
   <div class="slots-card">
-    <div class="card-header">
-      <h3>Все слоты</h3>
-      <div class="badge" id="slotsBadge">0</div>
+    <div class="tabs" id="tabs">
+      <button class="tab" data-tab="available" onclick="setTab('available')">
+        <span class="tab-count" id="count-available">0</span><span class="tab-label">Доступные</span>
+      </button>
+      <button class="tab" data-tab="booked" onclick="setTab('booked')">
+        <span class="tab-count" id="count-booked">0</span><span class="tab-label">Забронированные</span>
+      </button>
+      <button class="tab" data-tab="archive" onclick="setTab('archive')">
+        <span class="tab-count" id="count-archive">0</span><span class="tab-label">Архив</span>
+      </button>
     </div>
     <div class="slots-list" id="slotsList"><div class="empty-state">Загрузка...</div></div>
   </div>
@@ -215,7 +241,8 @@ function renderCalendar() {
   document.getElementById('monthTitle').innerHTML = `<span>${MONTHS[m]}</span> ${y}`;
   const firstDow = (new Date(y,m,1).getDay()+6)%7;
   const lastDay = new Date(y,m+1,0).getDate();
-  const todayStr = new Date().toISOString().slice(0,10);
+  const _t = new Date();
+  const todayStr = `${_t.getFullYear()}-${String(_t.getMonth()+1).padStart(2,'0')}-${String(_t.getDate()).padStart(2,'0')}`;
   const grid = document.getElementById('daysGrid');
   grid.innerHTML = '';
   for(let i=0;i<firstDow;i++){const e=document.createElement('div');e.className='day empty';grid.appendChild(e);}
@@ -267,23 +294,67 @@ async function deleteSlot(id){
   }catch(e){showToast(e.message,'error');}
 }
 
+// ── Категории слотов ──────────────────────────────────────────
+let currentTab = 'available';
+try { currentTab = localStorage.getItem('slotsTab') || 'available'; } catch(e) {}
+
+const BOOKING_BADGES = {
+  pending: ['pending', 'ОЖИДАЕТ'],
+  approved: ['approved', 'ПОДТВЕРЖДЁН'],
+  cancel_requested: ['cancel_requested', 'ЗАПРОС ОТМЕНЫ'],
+};
+
+function setTab(tab) {
+  currentTab = tab;
+  try { localStorage.setItem('slotsTab', tab); } catch(e) {}
+  renderSlotsList();
+}
+
+function slotCategory(s) {
+  return s.category || (s.is_booked ? 'booked' : 'available');
+}
+
 function renderSlotsList(){
   const list=document.getElementById('slotsList');
-  const badge=document.getElementById('slotsBadge');
-  badge.textContent=allSlots.filter(s=>!s.is_booked).length;
-  if(!allSlots.length){list.innerHTML='<div class="empty-state">📭 Нет слотов</div>';return;}
-  const sorted=[...allSlots].sort((a,b)=>a.datetime.localeCompare(b.datetime));
-  list.innerHTML=sorted.map(s=>{
+  const groups={available:[], booked:[], archive:[]};
+  allSlots.forEach(s => groups[slotCategory(s)].push(s));
+  // Ближайшие даты первыми, в архиве — самые свежие первыми
+  groups.available.sort((a,b)=>a.datetime.localeCompare(b.datetime));
+  groups.booked.sort((a,b)=>a.datetime.localeCompare(b.datetime));
+  groups.archive.sort((a,b)=>b.datetime.localeCompare(a.datetime));
+
+  Object.keys(groups).forEach(k => document.getElementById('count-'+k).textContent = groups[k].length);
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === currentTab));
+
+  const items = groups[currentTab] || [];
+  const emptyText = {
+    available: '📭 Нет свободных слотов',
+    booked: '📭 Нет забронированных уроков',
+    archive: '📭 Архив пуст',
+  }[currentTab];
+  const note = currentTab === 'archive' ? '<div class="archive-note">Прошедшие уроки хранятся 30 дней, затем удаляются автоматически</div>' : '';
+  if(!items.length){ list.innerHTML = note + `<div class="empty-state">${emptyText}</div>`; return; }
+
+  list.innerHTML = note + items.map(s=>{
     const dt=new Date(s.datetime);
-    const dateStr=dt.toLocaleDateString('ru-RU',{day:'2-digit',month:'short',year:'numeric'});
+    const dateStr=dt.toLocaleDateString('ru-RU',{weekday:'short',day:'2-digit',month:'short',year:'numeric'});
     const timeStr=dt.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
-    const studentLine = s.is_booked && s.student ? `<div class="slot-student">👤 ${s.student}</div>` : '';
-    return `<div class="slot-item ${s.is_booked?'is-booked':''}">
+    const studentLine = s.student ? `<div class="slot-student">👤 ${s.student}</div>` : '';
+    const cat = slotCategory(s);
+    let badge, deleteBtn = '';
+    if (cat === 'archive') {
+      badge = `<span class="slot-status past">${s.is_booked ? 'ПРОШЁЛ' : 'НЕ ЗАНЯТ'}</span>`;
+    } else if (cat === 'booked') {
+      const [cls, text] = BOOKING_BADGES[s.booking_status] || ['booked', 'ЗАНЯТ'];
+      badge = `<span class="slot-status ${cls}">${text}</span>`;
+      deleteBtn = `<button class="btn-delete" disabled title="Нельзя удалить забронированный слот">✕</button>`;
+    } else {
+      badge = `<span class="slot-status free">СВОБОДЕН</span>`;
+      deleteBtn = `<button class="btn-delete" onclick="deleteSlot(${s.id})" title="Удалить слот">✕</button>`;
+    }
+    return `<div class="slot-item ${s.is_booked?'is-booked':''} ${cat==='archive'?'is-archive':''}">
   <div class="slot-info"><div class="slot-date">${dateStr}</div><div class="slot-time">⏰ ${timeStr}</div>${studentLine}</div>
-  <div style="display:flex;gap:6px;align-items:center">
-    <span class="slot-status ${s.is_booked?'booked':'free'}">${s.is_booked?'ЗАНЯТ':'СВОБОДЕН'}</span>
-    <button class="btn-delete" onclick="deleteSlot(${s.id})" ${s.is_booked?'disabled':''}>✕</button>
-  </div></div>`;
+  <div style="display:flex;gap:6px;align-items:center">${badge}${deleteBtn}</div></div>`;
   }).join('');
 }
 
