@@ -28,9 +28,20 @@ async def payment_links_menu() -> InlineKeyboardMarkup:
 
 
 def booking_approval_kb(booking_id: int) -> InlineKeyboardMarkup:
+    """Кнопки под новой заявкой на урок"""
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"approve_booking:{booking_id}"),
             InlineKeyboardButton(text="❌ Отклонить", callback_data=f"reject_booking:{booking_id}"),
+        ]
+    ])
+
+
+def cancel_request_kb(booking_id: int) -> InlineKeyboardMarkup:
+    """Кнопки под запросом ученика на отмену урока"""
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✅ Подтвердить отмену", callback_data=f"approve_cancel:{booking_id}"),
+            InlineKeyboardButton(text="↩️ Отклонить", callback_data=f"reject_cancel:{booking_id}"),
         ]
     ])
