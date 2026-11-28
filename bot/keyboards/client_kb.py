@@ -11,6 +11,7 @@ def client_main_menu() -> InlineKeyboardMarkup:
         )],
         [InlineKeyboardButton(text="📋 Мои записи (±1 неделя)", callback_data="client_my_lessons")],
         [InlineKeyboardButton(text="💳 Способы оплаты", callback_data="client_payment")],
+        [InlineKeyboardButton(text="📜 Правила бронювання", callback_data="client_rules")],
     ])
 
 
