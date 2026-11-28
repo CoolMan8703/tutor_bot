@@ -93,6 +93,7 @@ python run.py
 | GET | `/api/slots` | Свободные слоты |
 | GET | `/api/slots/all` | Все слоты (для админа) |
 | POST | `/api/slots/add` | Добавить слот |
+
 | DELETE | `/api/slots/{id}` | Удалить слот |
 | POST | `/api/book` | Забронировать |
 | GET | `/api/payment-links` | Ссылки на оплату |
