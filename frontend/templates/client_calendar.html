@@ -99,8 +99,11 @@
   .my-booking-info { display: flex; flex-direction: column; gap: 2px; }
   .my-booking-date { font-size: 0.84rem; font-weight: 700; color: var(--text); }
   .my-booking-status { font-size: 0.7rem; color: var(--text-muted); }
-  .my-booking-status.approved { color: #4caf7a; }
-  .my-booking-status.pending { color: #b87d2a; }
+  .my-booking-status.approved { color: #3f9a64; }
+  .my-booking-status.pending { color: #b08a1e; }
+  .my-booking-status.cancel_requested { color: #c4701f; }
+  .my-booking-status.cancelled, .my-booking-status.rejected { color: #c05555; }
+  .my-booking-item.inactive .my-booking-date { color: var(--text-muted); text-decoration: line-through; }
   .btn-cancel-booking { width: 28px; height: 28px; background: rgba(192,85,85,0.1); border: 1.5px solid rgba(192,85,85,0.4); border-radius: 7px; color: #c05555; cursor: pointer; font-size: 14px; display: flex; align-items: center; justify-content: center; transition: all 0.18s; flex-shrink: 0; }
   .btn-cancel-booking:hover { background: #c05555; color: white; }
   .btn-cancel-booking:disabled { opacity: 0.3; cursor: not-allowed; }
@@ -110,10 +113,12 @@
   .modal-overlay.hidden { display: none; }
   .modal-box { background: var(--surface); border-radius: 16px; padding: 24px 20px; max-width: 320px; width: 100%; text-align: center; }
   .modal-box h3 { font-family: 'Cormorant Garamond', serif; font-size: 1.1rem; margin-bottom: 8px; }
-  .modal-box p { font-size: 0.82rem; color: var(--text-muted); margin-bottom: 20px; line-height: 1.5; }
+  .modal-box p { font-size: 0.82rem; color: var(--text-muted); margin-bottom: 20px; line-height: 1.5; white-space: pre-line; }
+  .modal-box .modal-icon { font-size: 1.8rem; margin-bottom: 6px; }
   .modal-btns { display: flex; gap: 10px; }
   .modal-btn { flex: 1; padding: 11px; border-radius: 10px; font-family: 'Nunito', sans-serif; font-weight: 700; font-size: 0.88rem; cursor: pointer; border: none; transition: all 0.18s; }
   .modal-btn.confirm { background: #c05555; color: white; }
+  .modal-btn.confirm.primary { background: var(--accent); }
   .modal-btn.cancel { background: var(--surface2); color: var(--text); border: 1.5px solid var(--border); }
   
   .toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%) translateY(50px); background:var(--text); color:white; border-radius:10px; padding:10px 18px; font-size:0.82rem; transition:all 0.3s; z-index:999; opacity:0; }
@@ -185,13 +190,14 @@
 </div>
 
 <!-- Модальное подтверждение отмены -->
-<div class="modal-overlay hidden" id="cancelModal">
+<div class="modal-overlay hidden" id="dialog">
   <div class="modal-box">
-    <h3>Отменить урок?</h3>
-    <p id="cancelModalText">Вы уверены, что хотите отменить этот урок?</p>
+    <div class="modal-icon" id="dialogIcon"></div>
+    <h3 id="dialogTitle"></h3>
+    <p id="dialogText"></p>
     <div class="modal-btns">
-      <button class="modal-btn cancel" onclick="closeCancelModal()">Нет</button>
-      <button class="modal-btn confirm" onclick="confirmCancel()">Да, отменить</button>
+      <button class="modal-btn cancel" id="dialogCancel" onclick="closeDialog()">Назад</button>
+      <button class="modal-btn confirm" id="dialogConfirm" onclick="dialogConfirmed()">OK</button>
     </div>
   </div>
 </div>
@@ -304,13 +310,76 @@ function selectTime(slotId, datetime, el) {
 
 function changeMonth(dir){currentDate.setMonth(currentDate.getMonth()+dir);selectedDate=null;selectedSlot=null;document.getElementById('timeSection').style.display='none';document.getElementById('formCard').style.display='none';renderCalendar();}
 
+// ── Универсальное окно подтверждения ───────────────────────────
+let dialogAction = null;
+
+function openDialog({icon='', title, text, confirmText, danger=false, onConfirm}) {
+  dialogAction = onConfirm;
+  document.getElementById('dialogIcon').textContent = icon;
+  document.getElementById('dialogTitle').textContent = title;
+  document.getElementById('dialogText').textContent = text;
+  const btn = document.getElementById('dialogConfirm');
+  btn.textContent = confirmText;
+  btn.className = 'modal-btn confirm' + (danger ? '' : ' primary');
+  document.getElementById('dialog').classList.remove('hidden');
+}
+
+function closeDialog() {
+  dialogAction = null;
+  document.getElementById('dialog').classList.add('hidden');
+}
+
+function dialogConfirmed() {
+  const action = dialogAction;   // сохраняем ДО закрытия окна
+  closeDialog();
+  if (action) action();
+}
+
+// ── Одноразовые сообщения (ученик видит их только в первый раз) ──
+const PREPAY_TEXT = 'Нагадуємо, що бронювання підтверджується викладачем після здійснення передоплати. Оплата проводиться поза ботом.';
+
+async function hasSeenNotice(tgId, key) {
+  try {
+    const r = await fetch(`${API_URL}/api/notices/${tgId}`);
+    if (!r.ok) return true;  // при ошибке не мешаем записи
+    const data = await r.json();
+    return (data.seen || []).includes(key);
+  } catch(e) { return true; }
+}
+
+async function markNoticeSeen(tgId, key) {
+  try {
+    await fetch(`${API_URL}/api/notices/seen`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({telegram_id: tgId, key})
+    });
+  } catch(e) { console.error(e); }
+}
+
 async function submitBooking() {
   if(!selectedSlot) return showToast('Выберите время урока','error');
   const name=document.getElementById('studentName').value.trim();
   const tgId=parseInt(document.getElementById('telegramId').value.trim());
-  const username=document.getElementById('telegramUsername').value.trim().replace('@','');
   if(!name) return showToast('Введите имя и фамилию','error');
   if(!tgId||isNaN(tgId)) return showToast('Введите корректный Telegram ID','error');
+
+  if (!(await hasSeenNotice(tgId, 'prepay_info'))) {
+    openDialog({
+      icon: '💳',
+      title: 'Передоплата',
+      text: PREPAY_TEXT,
+      confirmText: 'Зрозуміло',
+      onConfirm: async () => { await markNoticeSeen(tgId, 'prepay_info'); doBooking(); }
+    });
+    return;
+  }
+  doBooking();
+}
+
+async function doBooking() {
+  const name=document.getElementById('studentName').value.trim();
+  const tgId=parseInt(document.getElementById('telegramId').value.trim());
+  const username=document.getElementById('telegramUsername').value.trim().replace('@','');
 
   const btn=document.getElementById('bookBtn');
   btn.disabled=true; btn.textContent='Отправка...';
@@ -336,79 +405,92 @@ async function submitBooking() {
 }
   
 // ── Мои записи ────────────────────────────────────────────────
-let cancelBookingId = null;
+let myBookings = [];
 
 async function loadMyBookings() {
   if (!tgUser || !tgUser.id) return;
   try {
     const r = await fetch(`${API_URL}/api/bookings/my/${tgUser.id}`);
-    if (!r.ok) {
-      console.error('Ошибка загрузки записей:', r.status);
-      return;
-    }
-    const bookings = await r.json();
-    renderMyBookings(bookings);
+    if (!r.ok) { console.error('Ошибка загрузки записей:', r.status); return; }
+    myBookings = await r.json();
+    renderMyBookings();
   } catch(e) {
     console.error('Ошибка загрузки записей:', e);
-    // Убираем showToast чтобы не показывать ошибку пользователю
   }
 }
 
-function renderMyBookings(bookings) {
+function bookingDateStr(b) {
+  const dt = new Date(b.datetime);
+  return dt.toLocaleDateString('ru-RU', {day:'numeric', month:'long', year:'numeric'})
+    + ' в ' + dt.toLocaleTimeString('ru-RU', {hour:'2-digit', minute:'2-digit'});
+}
+
+function renderMyBookings() {
   const card = document.getElementById('myBookingsCard');
   const list = document.getElementById('myBookingsList');
   const badge = document.getElementById('myBookingsBadge');
 
-  if (!bookings.length) { card.classList.remove('show'); return; }
+  if (!myBookings.length) { card.classList.remove('show'); return; }
   card.classList.add('show');
-  badge.textContent = bookings.length;
+  const activeCount = myBookings.filter(b => !['cancelled','rejected'].includes(b.status)).length;
+  badge.textContent = activeCount;
 
-  list.innerHTML = bookings.map(b => {
-    const dt = new Date(b.datetime);
-    const dateStr = dt.toLocaleDateString('ru-RU', {day:'numeric', month:'long', year:'numeric'});
-    const timeStr = dt.toLocaleTimeString('ru-RU', {hour:'2-digit', minute:'2-digit'});
-    const statusLabel = b.status === 'approved' ? 'Подтверждён' : 'Ожидает подтверждения';
-    const cancelBtn = b.can_cancel
-      ? `<button class="btn-cancel-booking" onclick="openCancelModal(${b.id}, '${dateStr} в ${timeStr}')" title="Отменить урок">✕</button>`
-      : `<button class="btn-cancel-booking" disabled title="Отмена недоступна менее чем за 12 часов">🔒</button>`;
-    return `<div class="my-booking-item">
+  list.innerHTML = myBookings.map(b => {
+    const inactive = ['cancelled','rejected'].includes(b.status);
+    const btn = b.can_cancel
+      ? `<button class="btn-cancel-booking" onclick="askCancel(${b.id})" title="Отменить урок">✕</button>`
+      : '';
+    return `<div class="my-booking-item${inactive ? ' inactive' : ''}">
       <div class="my-booking-info">
-        <div class="my-booking-date">${dateStr} в ${timeStr}</div>
-        <div class="my-booking-status ${b.status}">${statusLabel}</div>
+        <div class="my-booking-date">${bookingDateStr(b)}</div>
+        <div class="my-booking-status ${b.status}">${b.status_label}</div>
       </div>
-      ${cancelBtn}
+      ${btn}
     </div>`;
   }).join('');
 }
 
-function openCancelModal(bookingId, dateStr) {
-  cancelBookingId = bookingId;
-  document.getElementById('cancelModalText').textContent = `Вы уверены, что хотите отменить урок ${dateStr}?`;
-  document.getElementById('cancelModal').classList.remove('hidden');
+function askCancel(bookingId) {
+  const b = myBookings.find(x => x.id === bookingId);
+  if (!b) return;
+  const when = bookingDateStr(b);
+
+  if (b.status === 'pending') {
+    openDialog({
+      icon: '🗓', title: 'Отменить заявку?',
+      text: `Заявка на ${when} ещё не подтверждена учителем, поэтому она будет отменена сразу.`,
+      confirmText: 'Да, отменить', danger: true,
+      onConfirm: () => sendCancel(bookingId)
+    });
+  } else if (b.late) {
+    openDialog({
+      icon: '⚠️', title: 'Пізнє скасування',
+      text: 'До початку заняття залишилося менше ніж 12 годин. Згідно з правилами, оплата за пізнє скасування не повертається. Ви можете надіслати запит викладачу для індивідуального розгляду.',
+      confirmText: 'Надіслати запит', danger: true,
+      onConfirm: () => sendCancel(bookingId)
+    });
+  } else {
+    openDialog({
+      icon: '🗓', title: 'Отменить урок?',
+      text: `Учителю будет отправлен запрос на отмену урока ${when}. До его ответа урок останется в расписании со статусом «Ожидает отмены».`,
+      confirmText: 'Отправить запрос', danger: true,
+      onConfirm: () => sendCancel(bookingId)
+    });
+  }
 }
 
-function closeCancelModal() {
-  cancelBookingId = null;
-  document.getElementById('cancelModal').classList.add('hidden');
-}
-
-async function confirmCancel() {
-  const bId = parseInt(cancelBookingId);  // сохраняем ДО закрытия модалки
-  closeCancelModal();
-
+async function sendCancel(bookingId) {
   const tgId = tgUser && tgUser.id ? parseInt(tgUser.id) : NaN;
-
-  if (!Number.isInteger(bId) || !Number.isInteger(tgId)) {
-    showToast(`Отладка: booking=${bId}, tg=${tgId}`, 'error');
+  if (!Number.isInteger(tgId)) {
+    showToast('Не удалось определить ваш Telegram ID', 'error');
     return;
   }
-
   try {
-    const url = `${API_URL}/api/bookings/${bId}/cancel?student_telegram_id=${tgId}`;
-    const r = await fetch(url, { method: 'DELETE' });
+    const url = `${API_URL}/api/bookings/${bookingId}/cancel?student_telegram_id=${tgId}`;
+    const r = await fetch(url, { method: 'POST' });
     const data = await r.json();
     if (r.ok) {
-      showToast('✅ Урок отменён');
+      showToast(data.status === 'cancel_requested' ? '📨 Запрос отправлен учителю' : '✅ Заявка отменена');
       await loadMyBookings();
       await loadSlots();
     } else {
@@ -421,7 +503,7 @@ async function confirmCancel() {
     showToast('Ошибка соединения: ' + e.message, 'error');
   }
 }
-  
+
 loadSlots();
 if (tgUser) loadMyBookings();
 </script>
