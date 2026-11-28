@@ -18,9 +18,14 @@ from pydantic import BaseModel
 from datetime import datetime, timedelta
 from typing import Optional
 
-from database import init_db, get_db, AsyncSessionLocal, AvailableSlot, Booking, PaymentLink
+from database import (
+    init_db, get_db, AsyncSessionLocal, AvailableSlot, Booking, PaymentLink, StudentNotice,
+    now_local, student_label, fmt_dt, LATE_CANCEL_HOURS, LESSON_MINUTES, ARCHIVE_DAYS,
+    STATUS_PENDING, STATUS_APPROVED, STATUS_CANCEL_REQUESTED, STATUS_CANCELLED,
+    STATUS_REJECTED, ACTIVE_STATUSES, STATUS_LABELS,
+)
 
-app = FastAPI(title="Tutor Bot API", version="2.0.0")
+app = FastAPI(title="Tutor Bot API", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -45,6 +50,12 @@ API_SECRET_KEY = os.getenv("API_SECRET_KEY", "supersecretkey")
 API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
 
 
+ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0"))
+
+# Одноразовые сообщения, которые ученик может отметить как прочитанные
+KNOWN_NOTICES = {"prepay_info"}
+
+
 @app.on_event("startup")
 async def startup():
     await init_db()
@@ -53,92 +64,99 @@ async def startup():
         thread = threading.Thread(target=run_bot_thread, daemon=True)
         thread.start()
         print("🤖 Бот запущен в фоновом потоке")
-    # Запускаем фоновые задачи
     asyncio.create_task(background_scheduler())
     print("✅ API сервер запущен")
 
 
 def run_bot_thread():
     """Запускает бота в отдельном потоке с собственным event loop"""
-    import asyncio
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    
+
     async def start_bot_no_signals():
         from aiogram import Bot, Dispatcher
         from bot.handlers import admin, client as client_handler
-
-        bot_token = os.getenv("BOT_TOKEN")
-        bot = Bot(token=bot_token)
-
         import bot.main as bot_module
+
+        bot = Bot(token=os.getenv("BOT_TOKEN"))
+        # Запоминаем бота и его loop — через них сервер отправляет уведомления
         bot_module.bot = bot
+        bot_module.bot_loop = asyncio.get_running_loop()
 
         dp = Dispatcher()
         dp.include_router(admin.router)
         dp.include_router(client_handler.router)
-        
+
         # start_polling без signal handlers — важно для работы в потоке
         await dp.start_polling(bot, handle_signals=False)
 
     loop.run_until_complete(start_bot_no_signals())
 
-async def background_scheduler():
-    """Фоновые задачи: автоудаление слотов + напоминание учителю каждые 4 часа"""
+
+async def notify(chat_id: int, text: str, reply_markup=None) -> bool:
     import bot.main as bot_module
-    last_reminder_hour = -1
+    return await bot_module.notify(chat_id, text, reply_markup)
+
+
+async def background_scheduler():
+    """Фоновые задачи (проверка раз в минуту)"""
+    last_reminder_block = -1
+    last_cleanup_hour = None
 
     while True:
-        await asyncio.sleep(60)  # проверка каждую минуту
-        now = datetime.utcnow()
+        await asyncio.sleep(60)
+        now = now_local()
 
         try:
-            # ── Задача 1: удалить свободные слоты за 12 часов до начала ──
-            cutoff = now + timedelta(hours=12)
+            # ── 1. Убираем свободные слоты, до которых осталось меньше 12 часов ──
+            cutoff = now + timedelta(hours=LATE_CANCEL_HOURS)
             async with AsyncSessionLocal() as db:
-                result = await db.execute(
+                expired_slots = (await db.execute(
                     select(AvailableSlot).where(
                         AvailableSlot.is_booked == False,
                         AvailableSlot.slot_datetime <= cutoff,
                         AvailableSlot.slot_datetime > now
                     )
-                )
-                expired_slots = result.scalars().all()
+                )).scalars().all()
                 for slot in expired_slots:
                     await db.delete(slot)
                 if expired_slots:
                     await db.commit()
-                    print(f"🗑 Удалено {len(expired_slots)} незабронированных слотов (за 12ч)")
+                    print(f"🗑 Удалено {len(expired_slots)} незабронированных слотов (менее 12ч до начала)")
 
-            # ── Задача 2: напоминание учителю каждые 4 часа если есть pending ──
-            current_4h_block = now.hour // 4
-            if current_4h_block != last_reminder_hour:
-                last_reminder_hour = current_4h_block
+            # ── 2. Раз в час: стираем архив старше 30 дней (слоты + бронирования) ──
+            hour_key = now.strftime("%Y-%m-%d %H")
+            if hour_key != last_cleanup_hour:
+                last_cleanup_hour = hour_key
+                border = now - timedelta(days=ARCHIVE_DAYS)
                 async with AsyncSessionLocal() as db:
-                    result = await db.execute(
-                        select(Booking).where(Booking.status == "pending")
-                    )
-                    pending = result.scalars().all()
+                    old_slots = await db.execute(delete(AvailableSlot).where(AvailableSlot.slot_datetime < border))
+                    old_bookings = await db.execute(delete(Booking).where(Booking.slot_datetime < border))
+                    await db.commit()
+                    if old_slots.rowcount or old_bookings.rowcount:
+                        print(f"🧹 Архив очищен: слотов {old_slots.rowcount}, бронирований {old_bookings.rowcount}")
 
+            # ── 3. Раз в 4 часа: напоминание учителю о неподтверждённых заявках ──
+            current_block = now.hour // 4
+            if current_block != last_reminder_block:
+                last_reminder_block = current_block
+                async with AsyncSessionLocal() as db:
+                    pending = (await db.execute(
+                        select(Booking).where(Booking.status == STATUS_PENDING)
+                    )).scalars().all()
                 if pending:
-                    bot = getattr(bot_module, 'bot', None)
-                    if bot:
-                        admin_tg_id = int(os.getenv("ADMIN_TELEGRAM_ID", "0"))
-                        from bot.keyboards.admin_kb import booking_approval_kb
-                        try:
-                            await bot.send_message(
-                                admin_tg_id,
-                                f"🔔 <b>Напоминание!</b>\n\n"
-                                f"У вас {len(pending)} заявок, ожидающих подтверждения.\n"
-                                f"Нажмите «📋 Ожидающие подтверждения» в меню бота.",
-                                parse_mode="HTML"
-                            )
-                        except Exception as e:
-                            print(f"Ошибка напоминания: {e}")
+                    await notify(
+                        ADMIN_TELEGRAM_ID,
+                        f"🔔 <b>Напоминание!</b>\n\n"
+                        f"У вас {len(pending)} заявок, ожидающих подтверждения.\n"
+                        f"Нажмите «📋 Ожидающие подтверждения» в меню бота."
+                    )
 
         except Exception as e:
             print(f"Ошибка планировщика: {e}")
-# ─── Модели ───────────────────────────────────────────────────────────────────
+
+
+# ─── Модели запросов ──────────────────────────────────────────────────────────
 
 class AddSlotRequest(BaseModel):
     datetime_str: str
@@ -149,6 +167,10 @@ class BookSlotRequest(BaseModel):
     student_telegram_id: int
     student_username: Optional[str] = None
     student_name: Optional[str] = None
+
+class NoticeSeenRequest(BaseModel):
+    telegram_id: int
+    key: str
 
 
 # ─── Страницы календарей ──────────────────────────────────────────────────────
@@ -177,7 +199,8 @@ async def client_calendar(request: Request):
 
 @app.get("/api/slots")
 async def get_slots(db: AsyncSession = Depends(get_db)):
-    now = datetime.utcnow()
+    """Будущие слоты для календаря ученика"""
+    now = now_local()
     result = await db.execute(
         select(AvailableSlot)
         .where(AvailableSlot.slot_datetime >= now)
@@ -189,28 +212,40 @@ async def get_slots(db: AsyncSession = Depends(get_db)):
 
 @app.get("/api/slots/all")
 async def get_all_slots(db: AsyncSession = Depends(get_db)):
-    """Все слоты (для админа), включая данные ученика по занятым слотам"""
-    since = datetime.utcnow() - timedelta(days=30)
-    result = await db.execute(
+    """Все слоты для учителя, разделённые на категории:
+    available — будущие свободные, booked — будущие занятые, archive — прошедшие"""
+    now = now_local()
+    since = now - timedelta(days=ARCHIVE_DAYS)
+    slots = (await db.execute(
         select(AvailableSlot)
         .where(AvailableSlot.slot_datetime >= since)
         .order_by(AvailableSlot.slot_datetime)
-    )
-    slots = result.scalars().all()
+    )).scalars().all()
 
-    booking_result = await db.execute(
-        select(Booking).where(Booking.status != "rejected")
-    )
-    bookings_by_slot = {}
-    for b in booking_result.scalars().all():
-        bookings_by_slot[b.slot_id] = b
+    # Активная бронь на каждый слот (отменённые и отклонённые не учитываем)
+    bookings = (await db.execute(
+        select(Booking).where(Booking.status.in_(ACTIVE_STATUSES))
+    )).scalars().all()
+    bookings_by_slot = {b.slot_id: b for b in bookings}
 
+    lesson = timedelta(minutes=LESSON_MINUTES)
     response = []
     for s in slots:
-        item = {"id": s.id, "datetime": s.slot_datetime.isoformat(), "is_booked": s.is_booked}
+        if s.slot_datetime + lesson <= now:
+            category = "archive"
+        elif s.is_booked:
+            category = "booked"
+        else:
+            category = "available"
+        item = {
+            "id": s.id,
+            "datetime": s.slot_datetime.isoformat(),
+            "is_booked": s.is_booked,
+            "category": category,
+        }
         booking = bookings_by_slot.get(s.id)
         if s.is_booked and booking:
-            item["student"] = f"@{booking.student_username}" if booking.student_username else (booking.student_name or "Неизвестно")
+            item["student"] = student_label(booking.student_username, booking.student_name)
             item["booking_status"] = booking.status
         response.append(item)
     return response
@@ -224,7 +259,7 @@ async def add_slot(req: AddSlotRequest, db: AsyncSession = Depends(get_db)):
         dt = datetime.fromisoformat(req.datetime_str)
     except ValueError:
         raise HTTPException(status_code=400, detail="Неверный формат даты")
-    if dt < datetime.utcnow():
+    if dt < now_local():
         raise HTTPException(status_code=400, detail="Нельзя добавить прошедшее время")
     existing = (await db.execute(select(AvailableSlot).where(AvailableSlot.slot_datetime == dt))).scalar_one_or_none()
     if existing:
@@ -259,7 +294,7 @@ async def book_slot(req: BookSlotRequest, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Слот не найден")
     if slot.is_booked:
         raise HTTPException(status_code=409, detail="Слот уже занят")
-    if slot.slot_datetime < datetime.utcnow():
+    if slot.slot_datetime < now_local():
         raise HTTPException(status_code=400, detail="Нельзя записаться на прошедшее время")
 
     slot.is_booked = True
@@ -269,18 +304,37 @@ async def book_slot(req: BookSlotRequest, db: AsyncSession = Depends(get_db)):
         student_telegram_id=req.student_telegram_id,
         student_username=req.student_username,
         student_name=req.student_name,
-        status="pending"
+        status=STATUS_PENDING
     )
     db.add(booking)
     await db.commit()
     await db.refresh(booking)
 
     asyncio.create_task(notify_teacher_new_booking(booking.id))
-    return {"booking_id": booking.id, "status": "pending", "message": "Заявка создана. Ожидайте подтверждения."}
+    return {"booking_id": booking.id, "status": STATUS_PENDING, "message": "Заявка создана. Ожидайте подтверждения."}
 
-@app.delete("/api/bookings/{booking_id}/cancel")
+
+async def notify_teacher_new_booking(booking_id: int):
+    async with AsyncSessionLocal() as db:
+        booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
+    if not booking:
+        return
+    from bot.keyboards.admin_kb import booking_approval_kb
+    await notify(
+        ADMIN_TELEGRAM_ID,
+        f"🔔 <b>Новая заявка на урок!</b>\n\n"
+        f"👤 Ученик: {student_label(booking.student_username, booking.student_name)}\n"
+        f"📅 Дата: <b>{fmt_dt(booking.slot_datetime)}</b>\n"
+        f"🆔 Заявка: #{booking.id}",
+        reply_markup=booking_approval_kb(booking.id)
+    )
+
+
+@app.api_route("/api/bookings/{booking_id}/cancel", methods=["POST", "DELETE"])
 async def cancel_booking(booking_id: int, student_telegram_id: int, db: AsyncSession = Depends(get_db)):
-    """Отмена бронирования учеником (только за 12+ часов до начала)"""
+    """Отмена урока учеником.
+    - Заявка ещё не подтверждена → отменяется сразу, учитель получает уведомление.
+    - Урок подтверждён → создаётся запрос на отмену, решение принимает учитель."""
     booking = (await db.execute(
         select(Booking).where(
             Booking.id == booking_id,
@@ -290,123 +344,127 @@ async def cancel_booking(booking_id: int, student_telegram_id: int, db: AsyncSes
 
     if not booking:
         raise HTTPException(status_code=404, detail="Бронирование не найдено")
-    if booking.status == "rejected":
-        raise HTTPException(status_code=400, detail="Бронирование уже отменено")
+    if booking.status == STATUS_CANCEL_REQUESTED:
+        raise HTTPException(status_code=400, detail="Запрос на отмену уже отправлен учителю")
+    if booking.status not in (STATUS_PENDING, STATUS_APPROVED):
+        raise HTTPException(status_code=400, detail="Это бронирование уже отменено")
 
-    # Проверяем 12-часовой лимит
-    now = datetime.utcnow()
-    if booking.slot_datetime - now < timedelta(hours=12):
-        raise HTTPException(status_code=403, detail="Отмена невозможна менее чем за 12 часов до урока")
+    now = now_local()
+    if booking.slot_datetime <= now:
+        raise HTTPException(status_code=400, detail="Урок уже начался")
 
-    # Освобождаем слот
-    slot = (await db.execute(
-        select(AvailableSlot).where(AvailableSlot.id == booking.slot_id)
-    )).scalar_one_or_none()
-    if slot:
-        slot.is_booked = False
+    if booking.status == STATUS_PENDING:
+        booking.status = STATUS_CANCELLED
+        slot = (await db.execute(select(AvailableSlot).where(AvailableSlot.id == booking.slot_id))).scalar_one_or_none()
+        if slot:
+            slot.is_booked = False
+        await db.commit()
+        asyncio.create_task(notify_teacher_pending_cancelled(booking.id))
+        return {"status": STATUS_CANCELLED, "message": "Заявка отменена"}
 
-    booking.status = "cancelled"
+    # Подтверждённый урок — только через запрос учителю
+    late = booking.slot_datetime - now < timedelta(hours=LATE_CANCEL_HOURS)
+    booking.status = STATUS_CANCEL_REQUESTED
     await db.commit()
-
-    # Уведомляем учителя
-    asyncio.create_task(notify_teacher_cancellation(booking_id))
-
-    return {"status": "cancelled"}
+    asyncio.create_task(notify_teacher_cancel_request(booking.id, late))
+    return {"status": STATUS_CANCEL_REQUESTED, "message": "Запрос на отмену отправлен учителю"}
 
 
-async def notify_teacher_cancellation(booking_id: int):
-    """Уведомление учителя об отмене урока учеником"""
-    try:
-        import bot.main as bot_module
-        bot = getattr(bot_module, 'bot', None)
-        if not bot:
-            return
+async def notify_teacher_pending_cancelled(booking_id: int):
+    async with AsyncSessionLocal() as db:
+        booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
+    if not booking:
+        return
+    await notify(
+        ADMIN_TELEGRAM_ID,
+        f"ℹ️ <b>Ученик отменил заявку</b>\n\n"
+        f"👤 Ученик: {student_label(booking.student_username, booking.student_name)}\n"
+        f"📅 Дата: <b>{fmt_dt(booking.slot_datetime)}</b>\n\n"
+        f"Заявка ещё не была подтверждена, слот снова свободен."
+    )
 
-        async with AsyncSessionLocal() as db:
-            booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
-            if not booking:
-                return
 
-        admin_tg_id = int(os.getenv("ADMIN_TELEGRAM_ID", "0"))
-        student_info = f"@{booking.student_username}" if booking.student_username else (booking.student_name or "Неизвестно")
-        dt_str = booking.slot_datetime.strftime("%d.%m.%Y в %H:%M")
-        await bot.send_message(
-            admin_tg_id,
-            f"❌ <b>Ученик отменил урок!</b>\n\n"
-            f"👤 Ученик: {student_info}\n"
-            f"📅 Дата: <b>{dt_str}</b>\n\n"
-            f"Слот снова свободен.",
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        print(f"Ошибка уведомления об отмене: {e}")
+async def notify_teacher_cancel_request(booking_id: int, late: bool):
+    async with AsyncSessionLocal() as db:
+        booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
+    if not booking:
+        return
+    from bot.keyboards.admin_kb import cancel_request_kb
+    late_note = "\n⚠️ <b>Поздняя отмена</b> — до урока меньше 12 часов." if late else ""
+    await notify(
+        ADMIN_TELEGRAM_ID,
+        f"🟠 <b>Запрос на отмену урока</b>\n\n"
+        f"👤 Ученик: {student_label(booking.student_username, booking.student_name)}\n"
+        f"📅 Дата: <b>{fmt_dt(booking.slot_datetime)}</b>{late_note}",
+        reply_markup=cancel_request_kb(booking.id)
+    )
+
 
 @app.get("/api/bookings/my/{telegram_id}")
 async def get_my_bookings(telegram_id: int, db: AsyncSession = Depends(get_db)):
-    """Будущие бронирования ученика для отображения в календаре"""
-    now = datetime.utcnow()
-    result = await db.execute(
+    """Будущие бронирования ученика для блока «Мои записи» в календаре"""
+    now = now_local()
+    bookings = (await db.execute(
         select(Booking).where(
             Booking.student_telegram_id == telegram_id,
             Booking.slot_datetime > now,
-            Booking.status.in_(["pending", "approved"])
         ).order_by(Booking.slot_datetime)
-    )
-    bookings = result.scalars().all()
-    cancellable_until = now + timedelta(hours=12)
+    )).scalars().all()
+    late_border = now + timedelta(hours=LATE_CANCEL_HOURS)
     return [
         {
             "id": b.id,
             "datetime": b.slot_datetime.isoformat(),
             "status": b.status,
-            "can_cancel": b.slot_datetime > cancellable_until
+            "status_label": STATUS_LABELS.get(b.status, b.status),
+            "can_cancel": b.status in (STATUS_PENDING, STATUS_APPROVED),
+            "late": b.status == STATUS_APPROVED and b.slot_datetime <= late_border,
         }
         for b in bookings
     ]
 
-async def notify_teacher_new_booking(booking_id: int):
-    try:
-        admin_tg_id = int(os.getenv("ADMIN_TELEGRAM_ID", "0"))
-        import bot.main as bot_module
-        bot = getattr(bot_module, 'bot', None)
-        if not bot:
-            return
-
-        async with AsyncSessionLocal() as db:
-            booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
-            if not booking:
-                return
-
-        from bot.keyboards.admin_kb import booking_approval_kb
-        student_info = f"@{booking.student_username}" if booking.student_username else booking.student_name or "Неизвестно"
-        dt_str = booking.slot_datetime.strftime("%d.%m.%Y в %H:%M")
-        await bot.send_message(
-            admin_tg_id,
-            f"🔔 <b>Новая заявка на урок!</b>\n\n"
-            f"👤 Ученик: {student_info}\n"
-            f"📅 Дата: <b>{dt_str}</b>\n"
-            f"🆔 Заявка: #{booking.id}",
-            parse_mode="HTML",
-            reply_markup=booking_approval_kb(booking.id)
-        )
-    except Exception as e:
-        print(f"Ошибка уведомления учителя: {e}")
-
 
 @app.get("/api/bookings/student/{telegram_id}")
 async def get_student_bookings(telegram_id: int, db: AsyncSession = Depends(get_db)):
-    now = datetime.utcnow()
+    now = now_local()
     result = await db.execute(
         select(Booking).where(
             Booking.student_telegram_id == telegram_id,
             Booking.slot_datetime >= now - timedelta(weeks=1),
             Booking.slot_datetime <= now + timedelta(weeks=1),
-            Booking.status != "rejected"
         ).order_by(Booking.slot_datetime)
     )
     return [{"id": b.id, "datetime": b.slot_datetime.isoformat(), "status": b.status}
             for b in result.scalars().all()]
 
+
+# ─── API: Одноразовые сообщения ученику ───────────────────────────────────────
+
+@app.get("/api/notices/{telegram_id}")
+async def get_seen_notices(telegram_id: int, db: AsyncSession = Depends(get_db)):
+    rows = (await db.execute(
+        select(StudentNotice.notice_key).where(StudentNotice.telegram_id == telegram_id)
+    )).scalars().all()
+    return {"seen": list(rows)}
+
+
+@app.post("/api/notices/seen")
+async def mark_notice_seen(req: NoticeSeenRequest, db: AsyncSession = Depends(get_db)):
+    if req.key not in KNOWN_NOTICES:
+        raise HTTPException(status_code=400, detail="Неизвестное сообщение")
+    existing = (await db.execute(
+        select(StudentNotice).where(
+            StudentNotice.telegram_id == req.telegram_id,
+            StudentNotice.notice_key == req.key
+        )
+    )).scalar_one_or_none()
+    if not existing:
+        db.add(StudentNotice(telegram_id=req.telegram_id, notice_key=req.key))
+        await db.commit()
+    return {"status": "ok"}
+
+
+# ─── API: Ссылки на оплату ────────────────────────────────────────────────────
 
 @app.get("/api/payment-links")
 async def get_payment_links(db: AsyncSession = Depends(get_db)):
