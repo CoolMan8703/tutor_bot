@@ -3,18 +3,18 @@ from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import Command
 from sqlalchemy import select, delete
-from database import AsyncSessionLocal, AdminSession, PaymentLink, Booking, AvailableSlot
-from bot.keyboards.admin_kb import booking_approval_kb, payment_links_menu
+from datetime import timedelta
+from database import (
+    AsyncSessionLocal, AdminSession, PaymentLink, Booking, AvailableSlot,
+    now_local, student_label, fmt_dt, LATE_CANCEL_HOURS,
+    STATUS_PENDING, STATUS_APPROVED, STATUS_CANCEL_REQUESTED,
+    STATUS_CANCELLED, STATUS_REJECTED, STATUS_LABELS,
+)
+from bot.keyboards.admin_kb import booking_approval_kb, cancel_request_kb, payment_links_menu
 from bot.keyboards.client_kb import admin_main_menu_with_webapp, client_main_menu
 
 router = Router()
-def student_label(username, name):
-    if username:
-        return f"@{username}"
-    if name:
-        return name
-    return "Неизвестно"
-    
+
 ADMIN_LOGIN = os.getenv("ADMIN_LOGIN", "teacher")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "password")
 ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "0"))
@@ -200,30 +200,49 @@ async def admin_back(callback: CallbackQuery):
     await callback.answer()
 
 
+# ─── Подтверждение / отклонение заявок на урок ────────────────────────────────
+
+async def _already_processed(callback: CallbackQuery, booking):
+    """Заявка уже обработана (например, ученик сам её отменил) — просто сообщаем"""
+    if booking is None:
+        await callback.message.edit_text("⚠️ Заявка не найдена.")
+    else:
+        await callback.message.edit_text(
+            f"ℹ️ Заявка #{booking.id} уже обработана.\n\n"
+            f"👤 Ученик: {student_label(booking.student_username, booking.student_name)}\n"
+            f"📅 {fmt_dt(booking.slot_datetime)}\n"
+            f"Текущий статус: {STATUS_LABELS.get(booking.status, booking.status)}",
+            parse_mode="HTML"
+        )
+    await callback.answer()
+
+
 @router.callback_query(F.data.startswith("approve_booking:"))
 async def approve_booking(callback: CallbackQuery):
+    from bot.main import notify
     booking_id = int(callback.data.split(":")[1])
     async with AsyncSessionLocal() as db:
         booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
-        if booking:
-            booking.status = "approved"
-            await db.commit()
-            payment_links = (await db.execute(select(PaymentLink).where(PaymentLink.is_active == True))).scalars().all()
-            dt_str = booking.slot_datetime.strftime("%d.%m.%Y в %H:%M")
-            payment_text = ""
-            if payment_links:
-                payment_text = "\n\n💳 <b>Ссылки на оплату:</b>\n"
-                for link in payment_links:
-                    payment_text += f"• <a href='{link.url}'>{link.title}</a>\n"
-            try:
-                from bot.main import bot
-                await bot.send_message(booking.student_telegram_id, f"✅ <b>Урок подтверждён!</b>\n\n📅 <b>{dt_str}</b>\nУчитель подтвердил вашу запись.{payment_text}", parse_mode="HTML")
-            except Exception:
-                pass
-    student_info = student_label(booking.student_username, booking.student_name) if booking else "?"
-    dt_str = booking.slot_datetime.strftime("%d.%m.%Y в %H:%M") if booking else "?"
+        if not booking or booking.status != STATUS_PENDING:
+            await _already_processed(callback, booking)
+            return
+        booking.status = STATUS_APPROVED
+        await db.commit()
+        payment_links = (await db.execute(select(PaymentLink).where(PaymentLink.is_active == True))).scalars().all()
+
+    dt_str = fmt_dt(booking.slot_datetime)
+    payment_text = ""
+    if payment_links:
+        payment_text = "\n\n💳 <b>Ссылки на оплату:</b>\n"
+        for link in payment_links:
+            payment_text += f"• <a href='{link.url}'>{link.title}</a>\n"
+    await notify(
+        booking.student_telegram_id,
+        f"✅ <b>Урок подтверждён!</b>\n\n📅 <b>{dt_str}</b>\nУчитель подтвердил вашу запись.{payment_text}"
+    )
     await callback.message.edit_text(
-        f"✅ Бронирование #{booking_id} <b>подтверждено</b>!\n\n👤 Ученик: {student_info}\n📅 {dt_str}",
+        f"✅ Бронирование #{booking_id} <b>подтверждено</b>!\n\n"
+        f"👤 Ученик: {student_label(booking.student_username, booking.student_name)}\n📅 {dt_str}",
         parse_mode="HTML"
     )
     await callback.answer("Подтверждено!")
@@ -231,22 +250,89 @@ async def approve_booking(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("reject_booking:"))
 async def reject_booking(callback: CallbackQuery):
+    from bot.main import notify
     booking_id = int(callback.data.split(":")[1])
     async with AsyncSessionLocal() as db:
         booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
-        if booking:
-            booking.status = "rejected"
-            slot = (await db.execute(select(AvailableSlot).where(AvailableSlot.id == booking.slot_id))).scalar_one_or_none()
-            if slot: slot.is_booked = False
-            await db.commit()
-            dt_str = booking.slot_datetime.strftime("%d.%m.%Y в %H:%M")
-            try:
-                from bot.main import bot
-                await bot.send_message(booking.student_telegram_id, f"❌ <b>Запись отклонена</b>\n\nУчитель отклонил запись на {dt_str}.\nВы можете выбрать другое время.", parse_mode="HTML")
-            except Exception:
-                pass
+        if not booking or booking.status != STATUS_PENDING:
+            await _already_processed(callback, booking)
+            return
+        booking.status = STATUS_REJECTED
+        slot = (await db.execute(select(AvailableSlot).where(AvailableSlot.id == booking.slot_id))).scalar_one_or_none()
+        if slot:
+            slot.is_booked = False
+        await db.commit()
+
+    dt_str = fmt_dt(booking.slot_datetime)
+    await notify(
+        booking.student_telegram_id,
+        f"❌ <b>Запись отклонена</b>\n\nУчитель отклонил запись на {dt_str}.\nВы можете выбрать другое время."
+    )
     await callback.message.edit_text(f"❌ Бронирование #{booking_id} <b>отклонено</b>.", parse_mode="HTML")
     await callback.answer("Отклонено.")
+
+
+# ─── Запросы учеников на отмену урока ─────────────────────────────────────────
+
+@router.callback_query(F.data.startswith("approve_cancel:"))
+async def approve_cancel(callback: CallbackQuery):
+    from bot.main import notify
+    booking_id = int(callback.data.split(":")[1])
+    async with AsyncSessionLocal() as db:
+        booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
+        if not booking or booking.status != STATUS_CANCEL_REQUESTED:
+            await _already_processed(callback, booking)
+            return
+
+        booking.status = STATUS_CANCELLED
+        slot = (await db.execute(select(AvailableSlot).where(AvailableSlot.id == booking.slot_id))).scalar_one_or_none()
+        early = booking.slot_datetime - now_local() >= timedelta(hours=LATE_CANCEL_HOURS)
+        if slot:
+            if early:
+                slot.is_booked = False      # 12+ часов: слот снова свободен для других
+            else:
+                await db.delete(slot)       # меньше 12 часов: убираем из расписания
+        await db.commit()
+
+    dt_str = fmt_dt(booking.slot_datetime)
+    await notify(
+        booking.student_telegram_id,
+        f"🔴 <b>Отмена подтверждена</b>\n\nУчитель подтвердил отмену урока {dt_str}."
+    )
+    slot_note = "Слот снова свободен для записи." if early else "Слот убран из расписания."
+    await callback.message.edit_text(
+        f"✅ Отмена урока <b>подтверждена</b>.\n\n"
+        f"👤 Ученик: {student_label(booking.student_username, booking.student_name)}\n"
+        f"📅 {dt_str}\n{slot_note}",
+        parse_mode="HTML"
+    )
+    await callback.answer("Отмена подтверждена")
+
+
+@router.callback_query(F.data.startswith("reject_cancel:"))
+async def reject_cancel(callback: CallbackQuery):
+    from bot.main import notify
+    booking_id = int(callback.data.split(":")[1])
+    async with AsyncSessionLocal() as db:
+        booking = (await db.execute(select(Booking).where(Booking.id == booking_id))).scalar_one_or_none()
+        if not booking or booking.status != STATUS_CANCEL_REQUESTED:
+            await _already_processed(callback, booking)
+            return
+        booking.status = STATUS_APPROVED
+        await db.commit()
+
+    dt_str = fmt_dt(booking.slot_datetime)
+    await notify(
+        booking.student_telegram_id,
+        f"↩️ <b>Запрос на отмену отклонён</b>\n\nУрок {dt_str} остаётся в расписании.\n"
+        f"Статус: {STATUS_LABELS[STATUS_APPROVED]}"
+    )
+    await callback.message.edit_text(
+        f"↩️ Отмена отклонена, урок остаётся.\n\n"
+        f"👤 Ученик: {student_label(booking.student_username, booking.student_name)}\n📅 {dt_str}",
+        parse_mode="HTML"
+    )
+    await callback.answer("Отмена отклонена")
 
 
 @router.callback_query(F.data == "admin_bookings")
@@ -254,12 +340,27 @@ async def admin_bookings(callback: CallbackQuery):
     if not await is_admin_authenticated(callback.from_user.id):
         await callback.answer("❌ Нет доступа", show_alert=True); return
     async with AsyncSessionLocal() as db:
-        bookings = (await db.execute(select(Booking).where(Booking.status == "pending").order_by(Booking.created_at))).scalars().all()
+        bookings = (await db.execute(
+            select(Booking)
+            .where(Booking.status.in_([STATUS_PENDING, STATUS_CANCEL_REQUESTED]))
+            .order_by(Booking.slot_datetime)
+        )).scalars().all()
     if not bookings:
-        await callback.message.answer("📋 Нет ожидающих подтверждения записей.", reply_markup=admin_main_menu_with_webapp())
+        await callback.message.answer("📋 Нет заявок и запросов, ожидающих ответа.", reply_markup=admin_main_menu_with_webapp())
     else:
         for b in bookings:
-            student_info = f"@{b.student_username}" if b.student_username else b.student_name or "Неизвестно"
-            dt_str = b.slot_datetime.strftime("%d.%m.%Y в %H:%M")
-            await callback.message.answer(f"📩 <b>Новая запись #{b.id}</b>\n\n👤 Ученик: {student_info}\n📅 Дата: <b>{dt_str}</b>", parse_mode="HTML", reply_markup=booking_approval_kb(b.id))
+            student_info = student_label(b.student_username, b.student_name)
+            dt_str = fmt_dt(b.slot_datetime)
+            if b.status == STATUS_PENDING:
+                await callback.message.answer(
+                    f"📩 <b>Новая запись #{b.id}</b>\n\n👤 Ученик: {student_info}\n📅 Дата: <b>{dt_str}</b>",
+                    parse_mode="HTML", reply_markup=booking_approval_kb(b.id)
+                )
+            else:
+                late = b.slot_datetime - now_local() < timedelta(hours=LATE_CANCEL_HOURS)
+                late_note = "\n⚠️ Поздняя отмена (менее 12 ч до урока)" if late else ""
+                await callback.message.answer(
+                    f"🟠 <b>Запрос на отмену #{b.id}</b>\n\n👤 Ученик: {student_info}\n📅 Дата: <b>{dt_str}</b>{late_note}",
+                    parse_mode="HTML", reply_markup=cancel_request_kb(b.id)
+                )
     await callback.answer()
